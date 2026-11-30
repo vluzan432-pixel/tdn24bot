@@ -305,6 +305,20 @@ def set_zoom_in_reminders(on: bool):
     set_setting("zoom_in_reminders", "1" if on else "0")
 
 
+UI_MODES = ("both", "classic", "webapp")
+
+
+def get_ui_mode(default: str = "both") -> str:
+    val = get_setting("ui_mode", default)
+    return val if val in UI_MODES else default
+
+
+def set_ui_mode(mode: str):
+    if mode not in UI_MODES:
+        raise ValueError(f"Unsupported ui_mode: {mode}")
+    set_setting("ui_mode", mode)
+
+
 def set_group(chat_id: int, group_name: str):
     conn = _connect()
     conn.execute(

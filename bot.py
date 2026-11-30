@@ -30,6 +30,7 @@ import io
 import logging
 import os
 import re
+import sys
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -45,7 +46,10 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MenuButtonCommands,
+    MenuButtonWebApp,
     Message,
+    WebAppInfo,
 )
 from aiohttp import web
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
@@ -55,6 +59,7 @@ from openpyxl.utils import get_column_letter
 
 import db
 import practice
+import webapp_api
 from schedule_data import (
     DAY_NAMES,
     GROUPS,
@@ -81,6 +86,18 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "change-me")
 CRON_SECRET = os.environ.get("CRON_SECRET", "change-me-too")
 WEBHOOK_PATH = f"/webhook/{WEBHOOK_SECRET}"
 PORT = int(os.environ.get("PORT", 10000))
+WEBAPP_URL = (
+    os.environ.get("WEBAPP_URL", "").strip().rstrip("/")
+    or (f"{WEBHOOK_BASE_URL}/webapp" if WEBHOOK_BASE_URL.startswith("https://") else "")
+)
+DEFAULT_UI_MODE = os.environ.get("UI_MODE", "both").strip().lower()
+if DEFAULT_UI_MODE not in db.UI_MODES:
+    DEFAULT_UI_MODE = "both"
+UI_MODE_LABELS = {
+    "both": "🔀 Обидва (Mini App + кнопки)",
+    "classic": "🔘 Тільки класичні кнопки (бекап)",
+    "webapp": "📱 Основний Mini App (+ кнопка бекапу)",
+}
 
 # Telegram user id(и) через кому — єдині, хто може редагувати ЗАГАЛЬНИЙ розклад
 # групи. Свій id можна дізнатись командою /whoami після першого /start.
@@ -108,6 +125,30 @@ def is_admin(chat_id: int) -> bool:
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher(storage=MemoryStorage())
+
+
+def current_ui_mode() -> str:
+    """Повертає активний режим інтерфейсу ('both' | 'classic' | 'webapp').
+    Якщо HTTPS-адреса Mini App не задана — автоматично відкатується в 'classic'."""
+    if not WEBAPP_URL.startswith("https://"):
+        return "classic"
+    return db.get_ui_mode(DEFAULT_UI_MODE)
+
+
+async def sync_menu_button():
+    """Синхронізує синю кнопку Menu Button біля поля вводу в Telegram."""
+    mode = current_ui_mode()
+    try:
+        if mode in ("both", "webapp") and WEBAPP_URL.startswith("https://"):
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(text="📱 Додаток", web_app=WebAppInfo(url=WEBAPP_URL))
+            )
+            log.info("MenuButtonWebApp встановлено на %s (режим: %s)", WEBAPP_URL, mode)
+        else:
+            await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+            log.info("MenuButton повернено до класичних команд (режим: %s)", mode)
+    except Exception:
+        log.exception("Не вдалося оновити MenuButton")
 
 
 class NoteState(StatesGroup):
@@ -850,13 +891,20 @@ def is_any_admin(chat_id: int) -> bool:
     return is_owner(chat_id) or bool(db.staff_permissions(chat_id))
 
 
-def main_menu_keyboard(chat_id: int) -> InlineKeyboardMarkup:
-    rows = [
+def main_menu_keyboard(chat_id: int, force_classic: bool = False) -> InlineKeyboardMarkup:
+    mode = "classic" if force_classic else current_ui_mode()
+    rows = []
+    if mode in ("both", "webapp") and WEBAPP_URL.startswith("https://"):
+        rows.append([InlineKeyboardButton(text="📱 Відкрити Mini App", web_app=WebAppInfo(url=WEBAPP_URL))])
+    if mode == "webapp":
+        rows.append([InlineKeyboardButton(text="🔘 Класичне меню (кнопки)", callback_data="classic_menu")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+    rows.extend([
         [InlineKeyboardButton(text="🎓 Навчання", callback_data="study_menu"),
          InlineKeyboardButton(text="🎼 Практика", callback_data="practice_menu")],
         [InlineKeyboardButton(text="👤 Мій профіль", callback_data="profile_menu"),
          InlineKeyboardButton(text="⚙️ Налаштування", callback_data="settings_menu")],
-    ]
+    ])
     if is_any_admin(chat_id):
         rows.append([InlineKeyboardButton(text="🛠 Панель керування", callback_data="admin_panel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1059,6 +1107,73 @@ async def cb_main_menu(callback: CallbackQuery, state: FSMContext):
         return
     await callback.message.edit_text(main_menu_text(group), reply_markup=main_menu_keyboard(callback.from_user.id))
     await callback.answer()
+
+
+@dp.callback_query(F.data == "classic_menu")
+async def cb_classic_menu(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    group = await require_group(callback)
+    if not group:
+        await callback.answer()
+        return
+    await callback.message.edit_text(
+        main_menu_text(group),
+        reply_markup=main_menu_keyboard(callback.from_user.id, force_classic=True),
+    )
+    await callback.answer("Класичне меню")
+
+
+@dp.message(Command("classic"))
+async def cmd_classic(message: Message, state: FSMContext):
+    """Персональний бекап: миттєво відкриває класичне кнопкове меню."""
+    await state.clear()
+    group = await require_group(message)
+    if not group:
+        return
+    await message.answer(
+        main_menu_text(group),
+        reply_markup=main_menu_keyboard(message.from_user.id, force_classic=True),
+    )
+
+
+@dp.message(Command("app"))
+async def cmd_app(message: Message, state: FSMContext):
+    """Швидкий запуск Telegram Mini App."""
+    await state.clear()
+    if not WEBAPP_URL.startswith("https://"):
+        await message.answer("Mini App зараз не налаштований (потрібен HTTPS WEBHOOK_BASE_URL або WEBAPP_URL). Використовуй /classic.")
+        return
+    await message.answer(
+        "📱 Натисни кнопку нижче, щоб відкрити Mini App (класичні кнопки завжди доступні через /classic):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📱 Відкрити Mini App", web_app=WebAppInfo(url=WEBAPP_URL))],
+            [InlineKeyboardButton(text="🔘 Класичне меню (кнопки)", callback_data="classic_menu")],
+        ]),
+    )
+
+
+@dp.message(Command("webapp_mode"))
+async def cmd_webapp_mode(message: Message):
+    """Аварійний перемикач режиму інтерфейсу (лише головний адмін):
+    /webapp_mode both | classic | webapp"""
+    if not is_owner(message.from_user.id):
+        await message.answer("Команда доступна лише головному адміністратору 🔒")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or parts[1].strip().lower() not in db.UI_MODES:
+        cur = current_ui_mode()
+        await message.answer(
+            f"Поточний режим: <b>{UI_MODE_LABELS[cur]}</b> (<code>{cur}</code>)\n\n"
+            "Використання:\n"
+            "• <code>/webapp_mode both</code> — Mini App + класичні кнопки одночасно\n"
+            "• <code>/webapp_mode classic</code> — повний бекап на класичні кнопки\n"
+            "• <code>/webapp_mode webapp</code> — головна кнопка Mini App + бекап-кнопка"
+        )
+        return
+    new_mode = parts[1].strip().lower()
+    db.set_ui_mode(new_mode)
+    await sync_menu_button()
+    await message.answer(f"✅ Режим інтерфейсу змінено на: <b>{UI_MODE_LABELS[new_mode]}</b>")
 
 
 @dp.callback_query(F.data == "study_menu")
@@ -2751,6 +2866,7 @@ def admin_panel_keyboard(chat_id: int, block: str | None = None) -> InlineKeyboa
             rows.append([B("📣 Попросити оновити профіль", "pra_ping")])
     elif block == "system":
         if is_owner(chat_id):
+            rows.append([B(f"📱 Режим: {UI_MODE_LABELS[current_ui_mode()]}", "panel_ui_mode")])
             rows.append([B("👥 Заступники та права", "panel_staff")])
             rows.append([B("🛠 Оновлення бота (розсилка)", "panel_update")])
             rows.append([B("🕘 Історія оновлень", "panel_updates_history")])
@@ -2791,6 +2907,19 @@ async def cb_admin_block(callback: CallbackQuery, state: FSMContext):
         ADMIN_BLOCK_TITLES[block], reply_markup=admin_panel_keyboard(callback.from_user.id, block)
     )
     await callback.answer()
+
+
+@dp.callback_query(F.data == "panel_ui_mode")
+async def cb_panel_ui_mode(callback: CallbackQuery):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Лише головний адмін 🔒", show_alert=True)
+        return
+    cur = current_ui_mode()
+    nxt = db.UI_MODES[(db.UI_MODES.index(cur) + 1) % len(db.UI_MODES)]
+    db.set_ui_mode(nxt)
+    await sync_menu_button()
+    await callback.message.edit_reply_markup(reply_markup=admin_panel_keyboard(callback.from_user.id, "system"))
+    await callback.answer(f"Режим: {UI_MODE_LABELS[nxt]}")
 
 
 @dp.callback_query(F.data == "panel_zoom_toggle")
@@ -4294,6 +4423,7 @@ async def on_startup(app: web.Application):
         log.info("Webhook встановлено на %s%s", WEBHOOK_BASE_URL, WEBHOOK_PATH)
     else:
         log.warning("WEBHOOK_BASE_URL не задано — вебхук не встановлено!")
+    await sync_menu_button()
 
 
 def main():
@@ -4311,6 +4441,7 @@ def main():
     app.router.add_get("/cron", cron_handler)
     app.router.add_get("/cron-status", cron_status_handler)
     app.router.add_get("/", health_handler)
+    webapp_api.setup_routes(app, bot=bot, bot_module=sys.modules[__name__])
 
     web.run_app(app, host="0.0.0.0", port=PORT)
 

@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Розклад і Практика — Mini App</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/webapp/styles.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="app-title" id="header-title">Розклад</div>
+        <div class="app-subtitle" id="header-sub">Завантаження...</div>
+      </div>
+      <button id="group-pill" class="pill-btn hidden" type="button" onclick="openGroupPicker()">
+        <span id="group-pill-label">—</span> ▾
+      </button>
+    </header>
+
+    <main id="view-root" class="view-root">
+      <div class="loader-wrap">
+        <div class="spinner"></div>
+        <p class="muted">Підключаємось до бота...</p>
+      </div>
+    </main>
+
+    <nav id="bottom-nav" class="bottom-nav hidden" aria-label="Навігація">
+      <button class="nav-item active" data-tab="schedule" onclick="switchTab('schedule')">
+        <span class="nav-ico">📅</span>
+        <span class="nav-lbl">Розклад</span>
+      </button>
+      <button class="nav-item" data-tab="study" onclick="switchTab('study')">
+        <span class="nav-ico">🎓</span>
+        <span class="nav-lbl">Навчання</span>
+      </button>
+      <button class="nav-item" data-tab="practice" onclick="switchTab('practice')">
+        <span class="nav-ico">🎼</span>
+        <span class="nav-lbl">Практика</span>
+      </button>
+      <button class="nav-item" data-tab="profile" onclick="switchTab('profile')">
+        <span class="nav-ico">⚙️</span>
+        <span class="nav-lbl">Профіль</span>
+      </button>
+      <button class="nav-item hidden" id="nav-admin" data-tab="admin" onclick="switchTab('admin')">
+        <span class="nav-ico">🛠</span>
+        <span class="nav-lbl">Адмін</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Модальне вікно -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" onclick="closeModal(event)">
+    <div class="modal-sheet" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h3 id="modal-title"></h3>
+        <button class="icon-btn" type="button" onclick="closeModal()">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast-сповіщення -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/webapp/app.js"></script>
+</body>
+</html>
