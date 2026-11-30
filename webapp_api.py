@@ -1086,7 +1086,37 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         auth = require_auth(request)
         if not auth:
             return _err("Unauthorized", 401)
-        db.delete_practice_photo(int(request.match_info["id"]))
+        chat_id, _ = auth
+        photo_id = int(request.match_info["id"])
+        # Перевіряємо, що фото належить запису цього користувача
+        owned = any(
+            any(p["id"] == photo_id for p in db.practice_photos(e["id"]))
+            for e in db.practice_entries(chat_id)
+        )
+        if not owned:
+            return _err("Фото не знайдено", 404)
+        db.delete_practice_photo(photo_id)
+        inv_user(chat_id, "practice_entries")
+        return _ok()
+
+    async def api_practice_photo_caption(request: web.Request):
+        auth = require_auth(request)
+        if not auth:
+            return _err("Unauthorized", 401)
+        chat_id, _ = auth
+        photo_id = int(request.match_info["id"])
+        body = await request.json()
+        caption = (body.get("caption") or "").strip()
+        if not caption:
+            return _err("Підпис порожній")
+        entry_id = None
+        for e in db.practice_entries(chat_id):
+            if any(p["id"] == photo_id for p in db.practice_photos(e["id"])):
+                entry_id = e["id"]
+                break
+        if not entry_id:
+            return _err("Фото не знайдено", 404)
+        db.update_practice_photo_caption(entry_id, photo_id, caption)
         inv_user(chat_id, "practice_entries")
         return _ok()
 
@@ -1097,18 +1127,25 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         chat_id, _ = auth
         if not db.profile_is_complete(chat_id):
             return _err("Спершу заповни профіль (ПІБ та родовий відмінок)")
-        entries = await practice._collect_entries_with_photos(bot, chat_id)
-        if not entries:
-            return _err("У щоденнику ще немає жодного запису")
-        profile, cfg = practice._ctx(chat_id)
-        data = await asyncio.to_thread(docx_generator.build_diary, profile, cfg, entries)
-        fname = f"Щоденник_практики_{practice.surname(profile)}.docx"
-        await bot.send_document(
-            chat_id,
-            BufferedInputFile(data, filename=fname),
-            caption=f"📘 <b>Щоденник практики</b> ({len(entries)} записів)",
-        )
-        return _ok({"filename": fname, "sent_to_chat": True})
+        try:
+            entries, failed = await practice._collect_entries_with_photos(bot, chat_id)
+            if not entries:
+                return _err("У щоденнику ще немає жодного запису")
+            profile, cfg = practice._ctx(chat_id)
+            data = await asyncio.to_thread(docx_generator.build_diary, profile, cfg, entries)
+            fname = f"Щоденник_практики_{practice.surname(profile)}.docx"
+            caption = f"📘 <b>Щоденник практики</b> ({len(entries)} записів)"
+            if failed:
+                caption += f"\n⚠️ {failed} фото не вдалося завантажити."
+            await bot.send_document(
+                chat_id,
+                BufferedInputFile(data, filename=fname),
+                caption=caption,
+            )
+            return _ok({"filename": fname, "sent_to_chat": True, "failed_photos": failed})
+        except Exception as e:
+            log.exception("api_practice_doc_diary error")
+            return _err(f"Помилка формування щоденника: {e}", 500)
 
     async def api_practice_doc_gaps(request: web.Request):
         auth = require_auth(request)
@@ -1137,14 +1174,15 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             return _err("ШІ не налаштований (GEMINI_API_KEY)")
         body = await request.json()
         extra = (body.get("extra") or "").strip()
-        entries = await practice._collect_entries_with_photos(bot, chat_id)
-        if not entries:
-            return _err("У щоденнику ще немає записів")
-        profile, cfg = practice._ctx(chat_id)
         try:
+            entries, failed = await practice._collect_entries_with_photos(bot, chat_id)
+            if not entries:
+                return _err("У щоденнику ще немає записів")
+            profile, cfg = practice._ctx(chat_id)
             sections = await practice_ai.generate_report_sections(profile, cfg, entries, extra)
             data = await asyncio.to_thread(docx_generator.build_report, profile, cfg, sections, entries)
         except Exception as e:
+            log.exception("api_practice_doc_report error")
             return _err(f"Помилка генерації звіту: {e}")
         fname = f"Звіт_з_практики_{practice.surname(profile)}.docx"
         await bot.send_document(
@@ -1603,6 +1641,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
     app.router.add_delete("/api/practice/entries/{id}", api_practice_entry_delete)
     app.router.add_post("/api/practice/entries/{id}/photos", api_practice_photo_upload)
     app.router.add_delete("/api/practice/photos/{id}", api_practice_photo_delete)
+    app.router.add_put("/api/practice/photos/{id}", api_practice_photo_caption)
     app.router.add_post("/api/practice/docs/diary", api_practice_doc_diary)
     app.router.add_post("/api/practice/docs/gaps", api_practice_doc_gaps)
     app.router.add_post("/api/practice/docs/report", api_practice_doc_report)

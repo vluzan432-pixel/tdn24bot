@@ -762,12 +762,20 @@ async function confirmIndImport() {
   } catch (e) { toast(e.message); }
 }
 
-async function renderMaterialsSub(el, subjectFilter = "") {
-  const qs = subjectFilter ? `?subject=${encodeURIComponent(subjectFilter)}` : "";
-  const { subjects, materials, schedule_subjects } = await apiCached(`/api/materials${qs}`, { onFresh: () => { if (state.tab === "study" && state.studySub === "materials") renderStudyTab(); } });
+async function renderMaterialsSub(el, subjectFilter = "", searchQ = "") {
+  const params = new URLSearchParams();
+  if (subjectFilter) params.set("subject", subjectFilter);
+  if (searchQ) params.set("q", searchQ);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const { subjects, materials, schedule_subjects } = await apiCached(`/api/materials${qs}`, { onFresh: () => { if (state.tab === "study" && state.studySub === "materials" && !searchQ) renderStudyTab(); } });
   window._schedSubjects = schedule_subjects;
 
-  let html = "";
+  let html = `
+    <div class="btn-row" style="margin-bottom:10px">
+      <input id="mat-search-inp" class="input" style="flex:2" placeholder="🔍 Пошук матеріалів..." value="${esc(searchQ)}"
+        onkeydown="if(event.key==='Enter') renderMaterialsSub(document.getElementById('study-body'), '', this.value.trim())" />
+      <button class="btn btn-sec btn-sm" style="flex:0 0 auto" onclick="renderMaterialsSub(document.getElementById('study-body'), '', document.getElementById('mat-search-inp').value.trim())">Знайти</button>
+    </div>`;
   if (hasPerm("materials")) {
     html += `<button class="btn btn-full" style="margin-bottom:10px" onclick="openAddMaterialModal()">➕ Додати матеріал</button>`;
   }
@@ -991,7 +999,10 @@ async function renderPracticeDiary(el) {
         ${(e.photos || []).map(p => `
           <div class="note-pill">
             <span>📷 ${esc(p.caption || "Фото")}</span>
-            <button class="icon-btn" style="width:26px;height:26px;font-size:12px" onclick="deletePracticePhoto(${p.id})">🗑</button>
+            <span style="white-space:nowrap">
+              <button class="icon-btn" style="width:26px;height:26px;font-size:12px" onclick="editPracticePhotoCaption(${p.id}, '${esc(p.caption || "").replace(/'/g, "\'")}')">✏️</button>
+              <button class="icon-btn" style="width:26px;height:26px;font-size:12px" onclick="deletePracticePhoto(${p.id})">🗑</button>
+            </span>
           </div>`).join("")}
         <div class="lesson-actions">
           <button class="btn btn-sec btn-sm" onclick="openUploadPhotoModal(${e.id})">📷 Додати фото</button>
@@ -1196,6 +1207,22 @@ async function submitUploadPhoto(entryId, btn) {
 async function deletePracticePhoto(photoId) {
   await api(`/api/practice/photos/${photoId}`, { method: "DELETE" });
   toast("Фото видалено");
+  await renderPracticeTab();
+}
+
+function editPracticePhotoCaption(photoId, curCaption) {
+  openModal("✏️ Підпис фото", `
+    <div class="field"><input id="ph-edit-cap" class="input" value="${esc(curCaption)}" /></div>
+    <button class="btn btn-full" onclick="submitEditPhotoCaption(${photoId})">Зберегти</button>
+  `);
+}
+
+async function submitEditPhotoCaption(photoId) {
+  const caption = document.getElementById("ph-edit-cap").value.trim();
+  if (!caption) return toast("Підпис не може бути порожнім");
+  await api(`/api/practice/photos/${photoId}`, { method: "PUT", json: { caption } });
+  closeModal();
+  toast("Підпис оновлено");
   await renderPracticeTab();
 }
 
@@ -1684,6 +1711,8 @@ async function sendPoll() {
 async function renderAdminPractice(el, ov) {
   const { students } = await api("/api/admin/practice/students");
   const gOpts = `<option value="">Усі групи</option>` + state.boot.groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
+  const gOnlyOpts = state.boot.groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
+  const newsList = ov.practice_news || [];
   el.innerHTML = `
     <div class="card">
       <div class="card-title">📢 Опублікувати новину практики</div>
@@ -1693,10 +1722,53 @@ async function renderAdminPractice(el, ov) {
       <button class="btn btn-full" onclick="publishPracticeNews()">Опублікувати і розіслати</button>
     </div>
     <div class="card">
+      <div class="card-title">🗂 Керування новинами практики (${newsList.length})</div>
+      ${newsList.map(n => `
+        <div class="toggle-row">
+          <div><b>${esc(n.title)}</b><div class="small muted">${esc(n.group_name || "Усі групи")} · ${esc(n.created_at || "")}</div></div>
+          <button class="btn btn-danger btn-sm" onclick="deleteAdminPracticeNews(${n.id})">🗑</button>
+        </div>`).join("") || `<div class="muted">Новин поки немає</div>`}
+    </div>
+    <div class="card">
+      <div class="card-title">⚙️ Налаштування практики групи</div>
+      <div class="btn-row" style="margin-bottom:8px">
+        <select id="pcfg-grp" class="select">${gOnlyOpts}</select>
+        <button class="btn btn-sec btn-sm" onclick="openPracticeCfgModal()">Відкрити налаштування</button>
+      </div>
+    </div>
+    <div class="card">
       <div class="card-title">👥 Студенти практики (${students.length})</div>
       ${students.map(s => `<div class="toggle-row"><div><b>${esc(s.full_name || ("ID " + s.chat_id))}</b><div class="small muted">${esc(s.group_name || "")} · ${esc(s.practice_base || "база не вказана")}</div></div><span class="badge">${s.entries_count ?? s.count ?? 0} зап.</span></div>`).join("") || `<div class="muted">Немає даних</div>`}
       <button class="btn btn-sec btn-full" style="margin-top:10px" onclick="pingNoProfile()">📣 Нагадати заповнити профіль</button>
     </div>`;
+}
+
+async function deleteAdminPracticeNews(id) {
+  if (!confirm("Видалити цю новину практики?")) return;
+  await api(`/api/admin/practice/news/${id}`, { method: "DELETE" });
+  toast("Новину видалено");
+  await renderAdminTab();
+}
+
+async function openPracticeCfgModal() {
+  const group = document.getElementById("pcfg-grp").value;
+  openModal(`⚙️ Налаштування практики · ${group}`, `<div class="loader-wrap"><div class="spinner"></div></div>`);
+  try {
+    const { cfg, labels } = await api(`/api/admin/practice/cfg?group=${encodeURIComponent(group)}`);
+    const fields = Object.entries(labels).map(([k, lbl]) => `
+      <div class="field"><label>${esc(lbl)}</label>
+        <input class="input pcfg-inp" data-key="${esc(k)}" value="${esc(cfg[k] || "")}" />
+      </div>`).join("");
+    document.getElementById("modal-body").innerHTML = `${fields}<button class="btn btn-full" onclick="savePracticeCfg('${esc(group)}')">💾 Зберегти</button>`;
+  } catch (e) { toast(e.message); }
+}
+
+async function savePracticeCfg(group) {
+  const cfg = {};
+  document.querySelectorAll(".pcfg-inp").forEach(inp => { cfg[inp.dataset.key] = inp.value; });
+  await api("/api/admin/practice/cfg", { method: "POST", json: { group, cfg } });
+  closeModal();
+  toast("Налаштування практики збережено ✅");
 }
 
 async function publishPracticeNews() {
@@ -1741,6 +1813,10 @@ function renderAdminSystem(el, ov) {
       <div class="card-title">🛠 Розсилка оновлення бота</div>
       <div class="field"><textarea id="upd-txt" class="textarea" placeholder="Що нового в боті..."></textarea></div>
       <button class="btn btn-full" onclick="sendBotUpdate()">Розіслати всім</button>
+    </div>
+    <div class="card">
+      <div class="card-title">🕘 Історія оновлень</div>
+      ${(ov.changelog || []).map(c => `<div class="toggle-row"><div><div class="small muted">${esc(c.created_at || "")}</div><div style="white-space:pre-wrap">${esc(c.text || "")}</div></div></div>`).join("") || `<div class="muted">Історія порожня</div>`}
     </div>`;
 }
 
