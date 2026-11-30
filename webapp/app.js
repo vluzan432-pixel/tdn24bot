@@ -75,29 +75,141 @@ function hasPerm(perm) {
   return Boolean(state.boot?.is_owner || state.boot?.permissions?.includes(perm));
 }
 
+// Індивідуальний кеш по користувачу (RAM + localStorage) для миттєвого відкриття вкладок
+const CACHE_NS = "tdn24_c2_" + (tg?.initDataUnsafe?.user?.id || "anon") + ":";
+const _memCache = new Map();
+const _inFlight = new Map();
+
+function cacheGet(key) {
+  let item = _memCache.get(key);
+  if (item) return item;
+  try {
+    const raw = localStorage.getItem(CACHE_NS + key);
+    if (raw) {
+      item = JSON.parse(raw);
+      _memCache.set(key, item);
+      return item;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function cacheSet(key, data) {
+  const item = { data, ts: Date.now() };
+  _memCache.set(key, item);
+  try {
+    localStorage.setItem(CACHE_NS + key, JSON.stringify(item));
+  } catch (_) {
+    // Якщо localStorage переповнений — чистимо старі записи нашого префікса
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(CACHE_NS)) localStorage.removeItem(k);
+      }
+      localStorage.setItem(CACHE_NS + key, JSON.stringify(item));
+    } catch (_) {}
+  }
+}
+
+function cacheInvalidate(...prefixes) {
+  const match = k => !prefixes.length || prefixes.some(p => k.startsWith(p));
+  for (const k of Array.from(_memCache.keys())) {
+    if (match(k)) _memCache.delete(k);
+  }
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const full = localStorage.key(i);
+      if (full && full.startsWith(CACHE_NS)) {
+        const shortKey = full.slice(CACHE_NS.length);
+        if (match(shortKey)) localStorage.removeItem(full);
+      }
+    }
+  } catch (_) {}
+}
+
+function _invalidateByWritePath(path) {
+  if (path.startsWith("/api/group")) cacheInvalidate();
+  else if (path.startsWith("/api/notes")) cacheInvalidate("/api/day", "/api/notes");
+  else if (path.startsWith("/api/individual")) cacheInvalidate("/api/individual", "/api/day", "/api/calendar");
+  else if (path.startsWith("/api/materials")) cacheInvalidate("/api/materials");
+  else if (path.startsWith("/api/edit")) cacheInvalidate("/api/day", "/api/edit", "/api/calendar");
+  else if (path.startsWith("/api/settings") || path.startsWith("/api/profile")) cacheInvalidate("/api/bootstrap");
+  else if (path.startsWith("/api/practice/entries") || path.startsWith("/api/practice/photos")) cacheInvalidate("/api/practice/entries");
+  else if (path.startsWith("/api/practice/reminders")) cacheInvalidate("/api/bootstrap");
+  else if (path.startsWith("/api/admin/")) cacheInvalidate("/api/admin/", "/api/bootstrap", "/api/practice/news");
+}
+
 async function api(path, opts = {}) {
+  const method = (opts.method || "GET").toUpperCase();
   const headers = Object.assign({}, opts.headers || {});
   if (tg?.initData) headers["X-Telegram-Init-Data"] = tg.initData;
   if (opts.json !== undefined) {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(opts.json);
   }
-  const res = await fetch(path, { method: opts.method || "GET", headers, body: opts.body });
+  const res = await fetch(path, { method, headers, body: opts.body });
   const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
   if (!res.ok || !data.ok) {
     throw new Error(data.error || `Помилка запиту (${res.status})`);
   }
+  if (method !== "GET") {
+    _invalidateByWritePath(path);
+  }
   return data;
+}
+
+async function apiCached(path, { ttl = 300000, staleAfter = 25000, onFresh = null } = {}) {
+  const cached = cacheGet(path);
+  const now = Date.now();
+  const fetchFresh = () => {
+    if (_inFlight.has(path)) return _inFlight.get(path);
+    const p = api(path).then(fresh => {
+      const prevStr = cached ? JSON.stringify(cached.data) : null;
+      cacheSet(path, fresh);
+      if (onFresh && prevStr !== JSON.stringify(fresh)) {
+        try { onFresh(fresh); } catch (_) {}
+      }
+      return fresh;
+    }).finally(() => _inFlight.delete(path));
+    _inFlight.set(path, p);
+    return p;
+  };
+
+  if (cached && (now - cached.ts) < ttl) {
+    if ((now - cached.ts) > staleAfter) {
+      fetchFresh().catch(() => {});
+    }
+    return cached.data;
+  }
+  return await fetchFresh();
+}
+
+function prefetchCommon() {
+  if (!state.boot?.registered) return;
+  const tomorrow = addDays(state.boot.today, 1);
+  setTimeout(() => {
+    apiCached(`/api/day?date=${encodeURIComponent(tomorrow)}`).catch(() => {});
+    apiCached("/api/practice/entries").catch(() => {});
+    apiCached("/api/session").catch(() => {});
+  }, 350);
 }
 
 // ------------------------------------------------------------------ старт
 
 async function init() {
   try {
-    state.boot = await api("/api/bootstrap");
-    state.selectedDate = state.boot.today;
-    state.att.date = state.boot.today;
-    state.att.group = state.boot.group || state.boot.groups[0] || "";
+    state.boot = await apiCached("/api/bootstrap", {
+      ttl: 600000,
+      staleAfter: 30000,
+      onFresh: fresh => {
+        state.boot = fresh;
+        updateChrome();
+        if (fresh.is_any_admin) document.getElementById("nav-admin").classList.remove("hidden");
+      },
+    });
+    if (!state.selectedDate) state.selectedDate = state.boot.today;
+    state.att.date = state.att.date || state.boot.today;
+    state.att.group = state.att.group || state.boot.group || state.boot.groups[0] || "";
     updateChrome();
     if (!state.boot.registered) {
       renderOnboarding();
@@ -107,6 +219,7 @@ async function init() {
         document.getElementById("nav-admin").classList.remove("hidden");
       }
       await renderCurrentTab();
+      prefetchCommon();
     }
   } catch (err) {
     document.getElementById("view-root").innerHTML = `
@@ -184,7 +297,16 @@ async function switchTab(tab) {
 
 async function renderCurrentTab() {
   const root = document.getElementById("view-root");
-  root.innerHTML = `<div class="loader-wrap"><div class="spinner"></div></div>`;
+  const cacheHint = {
+    schedule: `/api/day?date=${encodeURIComponent(state.selectedDate || "")}`,
+    study: state.studySub === "session" ? "/api/session" : (state.studySub === "individual" ? "/api/individual" : (state.studySub === "materials" ? "/api/materials" : null)),
+    practice: state.practiceSub === "diary" ? "/api/practice/entries" : (state.practiceSub === "news" ? "/api/practice/news" : "instant"),
+    profile: "instant",
+    admin: "/api/admin/overview",
+  }[state.tab];
+  if (cacheHint !== "instant" && (!cacheHint || !cacheGet(cacheHint))) {
+    root.innerHTML = `<div class="loader-wrap"><div class="spinner"></div></div>`;
+  }
   try {
     if (state.tab === "schedule") await renderScheduleTab();
     else if (state.tab === "study") await renderStudyTab();
@@ -199,7 +321,8 @@ async function renderCurrentTab() {
 // ================================================================== РОЗКЛАД
 
 async function renderScheduleTab() {
-  const data = await api(`/api/day?date=${encodeURIComponent(state.selectedDate)}`);
+  const dayUrl = `/api/day?date=${encodeURIComponent(state.selectedDate)}`;
+  const data = await apiCached(dayUrl, { onFresh: () => { if (state.tab === "schedule") renderScheduleTab(); } });
   state.dayData = data;
   const isToday = data.date === state.boot.today;
 
@@ -389,7 +512,7 @@ async function openCalendarModal(year, month) {
   const m = month || sm;
   openModal(`📆 ${MONTH_UA[m]} ${y}`, `<div class="loader-wrap"><div class="spinner"></div></div>`);
   try {
-    const data = await api(`/api/calendar?year=${y}&month=${m}`);
+    const data = await apiCached(`/api/calendar?year=${y}&month=${m}`, { ttl: 600000, staleAfter: 120000 });
     const firstDow = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7;
     const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
     let cells = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"].map(d => `<div class="cal-dow">${d}</div>`).join("");
@@ -481,7 +604,7 @@ async function setStudySub(sub) {
 }
 
 async function renderSessionSub(el) {
-  const { days } = await api("/api/session");
+  const { days } = await apiCached("/api/session", { ttl: 600000, staleAfter: 120000, onFresh: () => { if (state.tab === "study" && state.studySub === "session") renderStudyTab(); } });
   if (!days.length) {
     el.innerHTML = `<div class="card empty-state"><div class="big-ico">🧾</div><div>Розклад сесії поки не додано</div></div>`;
     return;
@@ -500,7 +623,7 @@ async function renderSessionSub(el) {
 }
 
 async function renderUpcomingSub(el) {
-  const data = await api(`/api/upcoming?week=${state.upcomingWeek}`);
+  const data = await apiCached(`/api/upcoming?week=${state.upcomingWeek}`, { ttl: 300000, staleAfter: 60000 });
   const nav = `
     <div class="day-nav">
       <button class="btn btn-sec btn-sm" ${data.week_offset <= 0 ? "disabled" : ""} onclick="shiftUpcoming(-1)">◀</button>
@@ -529,7 +652,7 @@ async function shiftUpcoming(delta) {
 }
 
 async function renderIndividualSub(el) {
-  const { lessons, has_import } = await api("/api/individual");
+  const { lessons, has_import } = await apiCached("/api/individual", { onFresh: () => { if (state.tab === "study" && state.studySub === "individual") renderStudyTab(); } });
   let html = `
     <div class="btn-row" style="margin-bottom:10px">
       <button class="btn btn-sm" onclick="openAddIndModal()">➕ Додати вручну</button>
@@ -641,7 +764,7 @@ async function confirmIndImport() {
 
 async function renderMaterialsSub(el, subjectFilter = "") {
   const qs = subjectFilter ? `?subject=${encodeURIComponent(subjectFilter)}` : "";
-  const { subjects, materials, schedule_subjects } = await api(`/api/materials${qs}`);
+  const { subjects, materials, schedule_subjects } = await apiCached(`/api/materials${qs}`, { onFresh: () => { if (state.tab === "study" && state.studySub === "materials") renderStudyTab(); } });
   window._schedSubjects = schedule_subjects;
 
   let html = "";
@@ -847,7 +970,7 @@ async function setPracticeSub(sub) {
 }
 
 async function renderPracticeDiary(el) {
-  const { entries } = await api("/api/practice/entries");
+  const { entries } = await apiCached("/api/practice/entries", { onFresh: () => { if (state.tab === "practice" && state.practiceSub === "diary") renderPracticeTab(); } });
   let html = `
     <div class="btn-row" style="margin-bottom:10px">
       <button class="btn" onclick="openAiEntryModal()">✨ Додати запис (ШІ)</button>
@@ -1089,7 +1212,8 @@ async function generateDiaryDoc(btn) {
 async function checkReportGaps(btn) {
   btn.disabled = true;
   try {
-    const { gaps } = await api("/api/practice/docs/gaps", { method: "POST" });
+    const extra = document.getElementById("rep-extra")?.value?.trim() || "";
+    const { gaps } = await api("/api/practice/docs/gaps", { method: "POST", json: { extra } });
     const box = document.getElementById("gaps-box");
     const list = Array.isArray(gaps) ? gaps : (gaps?.questions || gaps?.gaps || []);
     box.innerHTML = list.length
@@ -1121,7 +1245,7 @@ async function generateTheses(btn) {
 }
 
 async function renderPracticeNews(el) {
-  const { items } = await api("/api/practice/news");
+  const { items } = await apiCached("/api/practice/news", { onFresh: () => { if (state.tab === "practice" && state.practiceSub === "news") renderPracticeTab(); } });
   if (!items.length) {
     el.innerHTML = `<div class="card empty-state"><div class="big-ico">📢</div><div>Новин практики поки немає</div></div>`;
     return;
@@ -1289,7 +1413,7 @@ async function saveProfile() {
 // ================================================================== АДМІН-ПАНЕЛЬ
 
 async function renderAdminTab() {
-  const overview = await api("/api/admin/overview");
+  const overview = await apiCached("/api/admin/overview", { staleAfter: 20000 });
   window._adminOverview = overview;
 
   const subs = [["general", "⚙️ Загальне"]];

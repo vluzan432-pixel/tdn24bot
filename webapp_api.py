@@ -127,12 +127,62 @@ def _entry_with_extras(entry: dict, notes: list[dict]) -> dict:
     return item
 
 
+
+class _ApiCache:
+    """Легкий in-memory TTL-кеш на бекенді, щоб не ганяти зайві запити в Turso."""
+
+    def __init__(self):
+        self._store: dict[str, tuple[float, dict]] = {}
+
+    def get(self, key: str) -> dict | None:
+        item = self._store.get(key)
+        if not item:
+            return None
+        exp, val = item
+        if time.monotonic() > exp:
+            self._store.pop(key, None)
+            return None
+        return val
+
+    def set(self, key: str, val: dict, ttl: float = 120.0):
+        # Захист від розростання пам'яті на безкоштовному Render
+        if len(self._store) > 1500:
+            now = time.monotonic()
+            self._store = {k: v for k, v in self._store.items() if v[0] > now}
+            if len(self._store) > 1200:
+                self._store.clear()
+        self._store[key] = (time.monotonic() + ttl, val)
+
+    def invalidate_prefix(self, *prefixes: str):
+        for k in list(self._store.keys()):
+            if any(k.startswith(p) for p in prefixes):
+                self._store.pop(k, None)
+
+    def clear(self):
+        self._store.clear()
+
+
 # ------------------------------------------------------------------ маршрути
 
 def setup_routes(app: web.Application, *, bot, bot_module):
     """Реєструє маршрути Mini App (статика + /api/*) у спільному aiohttp app."""
 
     bot_token = getattr(bot_module, "BOT_TOKEN", "") or os.environ.get("BOT_TOKEN", "")
+    cache = _ApiCache()
+
+    def inv_user(chat_id: int, *sections: str):
+        if not sections:
+            cache.invalidate_prefix(f"u:{chat_id}:")
+        else:
+            cache.invalidate_prefix(*(f"u:{chat_id}:{s}" for s in sections))
+
+    def inv_group(group: str | None = None):
+        if group:
+            cache.invalidate_prefix(f"g:{group}:")
+        else:
+            cache.invalidate_prefix("g:")
+        # Денні/календарні дані залежать від групових правок
+        cache.invalidate_prefix("u:")
 
     def get_auth_user(request: web.Request) -> dict | None:
         init_data = request.headers.get("X-Telegram-Init-Data") or request.query.get("initData", "")
@@ -180,7 +230,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             return web.Response(status=404, text="Not found")
         return web.FileResponse(
             path,
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            headers={"Cache-Control": "public, max-age=300, stale-while-revalidate=600"},
         )
 
     # --- Bootstrap / Профіль користувача ---
@@ -190,12 +240,16 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not auth:
             return _err("Не вдалося підтвердити сесію Telegram. Відкрий додаток з бота.", 401)
         chat_id, tg_user = auth
+        ck = f"u:{chat_id}:boot"
+        cached = cache.get(ck)
+        if cached is not None:
+            return _ok(cached)
         user = db.get_user(chat_id)
         group = user["group"] if user else None
         perms = sorted(bot_module.PERMISSIONS) if _is_owner(chat_id) else sorted(db.staff_permissions(chat_id))
         profile = db.get_profile(chat_id) or {}
         cfg = db.get_practice_cfg(group) if group else db._practice_defaults()
-        return _ok({
+        payload = {
             "chat_id": chat_id,
             "tg_user": {
                 "first_name": tg_user.get("first_name", ""),
@@ -225,7 +279,9 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             "practice_cfg": cfg,
             "practice_rem": db.get_practice_reminder(chat_id),
             "practice_cfg_labels": db.PRACTICE_CFG_LABELS,
-        })
+        }
+        cache.set(ck, payload, ttl=90)
+        return _ok(payload)
 
     async def api_set_group(request: web.Request):
         auth = require_auth(request)
@@ -237,6 +293,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if group not in GROUPS:
             return _err("Невідома група")
         db.set_group(chat_id, group)
+        inv_user(chat_id)
         return _ok({"group": group})
 
     # --- Розклад, Календар, Сесія, Найближчі, Пошук ---
@@ -251,16 +308,22 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             return _err("Спершу обери групу", 400)
         group = user["group"]
         d = _parse_iso_date(request.query.get("date"), bot_module.today_kyiv())
+        ck = f"u:{chat_id}:day:{group}:{d.isoformat()}"
+        cached = cache.get(ck)
+        if cached is not None:
+            return _ok(cached)
         entries = bot_module.build_day_entries(chat_id, group, d)
         notes_map = db.notes_for_lessons(chat_id, [e["note_key"] for e in entries])
         enriched = [_entry_with_extras(e, notes_map.get(e["note_key"], [])) for e in entries]
-        return _ok({
+        payload = {
             "date": d.isoformat(),
             "display_date": d.strftime("%d.%m.%Y"),
             "day_name": DAY_NAMES[d.weekday()],
             "group": group,
             "entries": enriched,
-        })
+        }
+        cache.set(ck, payload, ttl=120)
+        return _ok(payload)
 
     async def api_calendar(request: web.Request):
         auth = require_auth(request)
@@ -280,18 +343,28 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             year, month = today.year, today.month
             first_day = date(year, month, 1)
 
+        ck = f"u:{chat_id}:cal:{group}:{year}-{month:02d}"
+        cached = cache.get(ck)
+        if cached is not None:
+            return _ok(cached)
+        ind_all = db.all_individual_lessons(chat_id)
         days_info = {}
         d = first_day
         while d.month == month:
-            entries = bot_module.build_day_entries(chat_id, group, d)
-            active = [e for e in entries if not e.get("cancelled")]
+            day_name = DAY_NAMES[d.weekday()]
+            date_str = d.strftime("%d.%m")
+            base_cnt = len(lessons_for_date(group, d))
+            ses_cnt = len(session_events_for_date(group, d))
+            ind_cnt = sum(1 for il in ind_all if il.get("weekday") == day_name or il.get("date") == date_str)
             days_info[d.isoformat()] = {
-                "count": len(active),
-                "has_session": any(e.get("source") == "session" for e in active),
-                "has_individual": any(e.get("source") == "individual" for e in active),
+                "count": base_cnt + ses_cnt + ind_cnt,
+                "has_session": ses_cnt > 0,
+                "has_individual": ind_cnt > 0,
             }
             d += timedelta(days=1)
-        return _ok({"year": year, "month": month, "days": days_info})
+        payload = {"year": year, "month": month, "days": days_info}
+        cache.set(ck, payload, ttl=300)
+        return _ok(payload)
 
     async def api_session(request: web.Request):
         auth = require_auth(request)
@@ -302,6 +375,10 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not user:
             return _err("Спершу обери групу")
         group = user["group"]
+        ck = f"g:{group}:session"
+        cached = cache.get(ck)
+        if cached is not None:
+            return _ok(cached)
         dates = sorted({e["date"] for e in session_events_for_group(group)})
         days = []
         for iso in dates:
@@ -313,7 +390,9 @@ def setup_routes(app: web.Application, *, bot, bot_module):
                 "day_name": DAY_NAMES[d.weekday()],
                 "entries": [_entry_with_extras(e, []) for e in entries],
             })
-        return _ok({"group": group, "days": days})
+        payload = {"group": group, "days": days}
+        cache.set(ck, payload, ttl=300)
+        return _ok(payload)
 
     async def api_upcoming(request: web.Request):
         auth = require_auth(request)
@@ -418,6 +497,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not lesson_key or not text:
             return _err("Текст нотатки порожній")
         note_id = db.add_note(chat_id, lesson_key, lesson_label or "Пара", text)
+        inv_user(chat_id, "day:")
         return _ok({"id": note_id})
 
     async def api_notes_update(request: web.Request):
@@ -430,6 +510,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         text = (body.get("text") or "").strip()
         if not text:
             return _err("Текст нотатки порожній")
+        inv_user(chat_id, "day:")
         if not db.update_note(chat_id, note_id, text):
             return _err("Нотатку не знайдено", 404)
         return _ok()
@@ -441,6 +522,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         chat_id, _ = auth
         note_id = int(request.match_info["id"])
         db.delete_note(chat_id, note_id)
+        inv_user(chat_id, "day:")
         return _ok()
 
     async def api_notes_delete_all(request: web.Request):
@@ -449,6 +531,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             return _err("Unauthorized", 401)
         chat_id, _ = auth
         count = db.delete_all_notes(chat_id)
+        inv_user(chat_id, "day:")
         return _ok({"deleted": count})
 
     # --- Індивідуальні заняття ---
@@ -492,6 +575,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             teacher=teacher,
             room=room,
         )
+        inv_user(chat_id, "day:", "cal:")
         return _ok({"id": lesson_id})
 
     async def api_individual_delete(request: web.Request):
@@ -500,6 +584,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             return _err("Unauthorized", 401)
         chat_id, _ = auth
         db.delete_individual_lesson(chat_id, int(request.match_info["id"]))
+        inv_user(chat_id, "day:", "cal:")
         return _ok()
 
     async def api_individual_delete_all(request: web.Request):
@@ -508,6 +593,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             return _err("Unauthorized", 401)
         chat_id, _ = auth
         count = db.delete_all_individual_lessons(chat_id)
+        inv_user(chat_id, "day:", "cal:")
         return _ok({"deleted": count})
 
     async def api_individual_import_preview(request: web.Request):
@@ -545,6 +631,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not lessons:
             return _err("Немає занять для збереження")
         count = db.replace_imported_individual_lessons(chat_id, lessons)
+        inv_user(chat_id, "day:", "cal:")
         return _ok({"saved": count})
 
     # --- Матеріали ---
@@ -689,6 +776,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             base_pair=e.get("orig_pair") or e.get("pair"),
             base_time=e.get("orig_time") or e.get("time"),
         )
+        inv_group(user["group"])
         await bot_module.broadcast_group(
             user["group"],
             f"⛔ <b>Скасовано пару</b> на {d.strftime('%d.%m')}:\n"
@@ -721,6 +809,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             room=(body.get("room") or "").strip() or None,
             note=(body.get("note") or "").strip() or None,
         )
+        inv_group(user["group"])
         await bot_module.broadcast_group(
             user["group"],
             f"✏️ <b>Зміна в розкладі</b> на {d.strftime('%d.%m')}:\n"
@@ -750,6 +839,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             teacher=(body.get("teacher") or "").strip() or None,
             room=(body.get("room") or "").strip() or None,
         )
+        inv_group(user["group"])
         await bot_module.broadcast_group(
             user["group"],
             f"➕ <b>Додано пару</b> на {d.strftime('%d.%m')}:\n"
@@ -770,6 +860,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not override_id:
             return _err("Не вказано override_id")
         db.delete_override(override_id)
+        inv_group(user["group"])
         await bot_module.broadcast_group(user["group"], "↩️ <b>Повернуто базовий розклад</b> (редагування скасовано).")
         return _ok()
 
@@ -806,6 +897,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
                 return _err("Хвилини мають бути від 1 до 240")
             db.add_reminder_offset(chat_id, minutes)
 
+        inv_user(chat_id, "boot")
         user = db.get_user(chat_id)
         return _ok({
             "settings": {
@@ -832,6 +924,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         payload = {k: (str(v).strip() if v is not None else "") for k, v in body.items() if k in allowed}
         if payload:
             db.save_profile(chat_id, **payload)
+            inv_user(chat_id, "boot")
         return _ok({
             "profile": db.get_profile(chat_id) or {},
             "profile_complete": db.profile_is_complete(chat_id),
@@ -858,10 +951,16 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not auth:
             return _err("Unauthorized", 401)
         chat_id, _ = auth
+        ck = f"u:{chat_id}:practice_entries"
+        cached = cache.get(ck)
+        if cached is not None:
+            return _ok(cached)
         entries = db.practice_entries(chat_id)
         for e in entries:
             e["photos"] = db.practice_photos(e["id"])
-        return _ok({"entries": entries})
+        payload = {"entries": entries}
+        cache.set(ck, payload, ttl=180)
+        return _ok(payload)
 
     async def api_practice_ai_analyze(request: web.Request):
         auth = require_auth(request)
@@ -871,16 +970,17 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not ai.ai_configured():
             return _err("ШІ не налаштований (GEMINI_API_KEY)")
         body = await request.json()
-        entry_date = (body.get("entry_date") or bot_module.today_kyiv().isoformat()).strip()
         raw = (body.get("raw") or "").strip()
         if not raw:
             return _err("Опиши, що робив(ла) на практиці")
+        if os.environ.get("PRACTICE_SKIP_ANALYSIS") == "1":
+            return _ok({"analysis": {"questions": []}})
         profile, cfg = practice._ctx(chat_id)
         try:
-            res = await practice_ai.analyze_entry(profile, cfg, entry_date, raw)
+            questions = await practice_ai.analyze_entry(profile, cfg, raw)
         except Exception as e:
             return _err(f"Помилка ШІ: {e}")
-        return _ok({"analysis": res})
+        return _ok({"analysis": {"questions": questions or []}})
 
     async def api_practice_ai_generate(request: web.Request):
         auth = require_auth(request)
@@ -896,9 +996,15 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         extra = (body.get("extra") or "").strip()
         if not raw:
             return _err("Порожній опис")
+        desc = raw
+        if answers:
+            desc += "\nВідповіді на уточнення: " + answers
+        if extra:
+            desc += "\nДодаткові побажання: " + extra
+        desc = desc[:6000]
         profile, cfg = practice._ctx(chat_id)
         try:
-            draft = await practice_ai.generate_entry(profile, cfg, entry_date, raw, answers, extra)
+            draft = await practice_ai.generate_entry(profile, cfg, practice.fmt_ua(entry_date), desc)
         except Exception as e:
             return _err(f"Помилка ШІ: {e}")
         return _ok({"draft": draft})
@@ -915,6 +1021,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not tasks:
             return _err("Поле виконаних робіт порожнє")
         entry_id = db.add_practice_entry(chat_id, entry_date, tasks, annotation)
+        inv_user(chat_id, "practice_entries")
         return _ok({"id": entry_id})
 
     async def api_practice_entry_update(request: web.Request):
@@ -928,6 +1035,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             chat_id, entry_id,
             **{k: v for k, v in body.items() if k in ("entry_date", "tasks", "annotation")},
         )
+        inv_user(chat_id, "practice_entries")
         return _ok()
 
     async def api_practice_entry_delete(request: web.Request):
@@ -936,6 +1044,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             return _err("Unauthorized", 401)
         chat_id, _ = auth
         db.delete_practice_entry(chat_id, int(request.match_info["id"]))
+        inv_user(chat_id, "practice_entries")
         return _ok()
 
     async def api_practice_photo_upload(request: web.Request):
@@ -970,6 +1079,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         )
         file_id = sent.photo[-1].file_id
         photo_id = db.add_practice_photo(entry_id, file_id, caption)
+        inv_user(chat_id, "practice_entries")
         return _ok({"id": photo_id, "file_id": file_id, "caption": caption})
 
     async def api_practice_photo_delete(request: web.Request):
@@ -977,6 +1087,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not auth:
             return _err("Unauthorized", 401)
         db.delete_practice_photo(int(request.match_info["id"]))
+        inv_user(chat_id, "practice_entries")
         return _ok()
 
     async def api_practice_doc_diary(request: web.Request):
@@ -1004,16 +1115,15 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if not auth:
             return _err("Unauthorized", 401)
         chat_id, _ = auth
-        if not ai.ai_configured():
-            return _err("ШІ не налаштований (GEMINI_API_KEY)")
+        body = await request.json() if request.can_read_body else {}
+        extra = (body.get("extra") or "").strip() if isinstance(body, dict) else ""
         entries = db.practice_entries(chat_id)
         if not entries:
             return _err("У щоденнику ще немає записів")
-        profile, cfg = practice._ctx(chat_id)
         try:
-            gaps = await practice_ai.detect_gaps(profile, cfg, entries)
+            gaps = practice_ai.detect_gaps(entries, extra)
         except Exception as e:
-            return _err(f"Помилка ШІ: {e}")
+            return _err(f"Помилка перевірки: {e}")
         return _ok({"gaps": gaps})
 
     async def api_practice_doc_report(request: web.Request):
@@ -1101,6 +1211,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         chat_id, _ = auth
         body = await request.json()
         db.set_practice_reminder(chat_id, **body)
+        inv_user(chat_id, "boot")
         return _ok({"practice_rem": db.get_practice_reminder(chat_id)})
 
     # --- Адмін-панель ---
@@ -1135,6 +1246,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         if mode not in db.UI_MODES:
             return _err("Допустимі режими: both, classic, webapp")
         db.set_ui_mode(mode)
+        cache.clear()
         await bot_module.sync_menu_button()
         return _ok({"ui_mode": bot_module.current_ui_mode()})
 
@@ -1147,6 +1259,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             return _err("Потрібне право schedule", 403)
         new_val = not db.zoom_in_reminders_enabled()
         db.set_zoom_in_reminders(new_val)
+        cache.clear()
         return _ok({"zoom_in_reminders": new_val})
 
     async def api_admin_announce(request: web.Request):
