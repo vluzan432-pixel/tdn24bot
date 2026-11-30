@@ -4434,7 +4434,7 @@ def main():
     practice.configure(has_permission=has_permission)
     dp.include_router(practice.router)
 
-    app = web.Application()
+    app = web.Application(client_max_size=25 * 1024 * 1024)  # 25 MB для фото, Excel та матеріалів
     app.on_startup.append(on_startup)
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET).register(app, path=WEBHOOK_PATH)
     setup_application(app, dp, bot=bot)

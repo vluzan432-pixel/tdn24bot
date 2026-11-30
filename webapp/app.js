@@ -1149,22 +1149,48 @@ function openUploadPhotoModal(entryId) {
   openModal("📷 Додати фото-додаток", `
     <div class="field"><label>Фото</label><input id="ph-file" type="file" accept="image/*" class="input" /></div>
     <div class="field"><label>Підпис (необов'язково)</label><input id="ph-cap" class="input" placeholder="Автопідпис, якщо порожньо" /></div>
-    <button class="btn btn-full" onclick="submitUploadPhoto(${entryId})">Завантажити</button>
+    <button id="ph-upload-btn" class="btn btn-full" onclick="submitUploadPhoto(${entryId}, this)">Завантажити</button>
   `);
 }
 
-async function submitUploadPhoto(entryId) {
-  const f = document.getElementById("ph-file").files[0];
-  if (!f) return toast("Обери фото");
-  const fd = new FormData();
-  fd.append("photo", f);
-  fd.append("caption", document.getElementById("ph-cap").value.trim());
+async function compressPhotoIfNeeded(file, maxSide = 1600, quality = 0.85) {
+  if (!file.type.startsWith("image/") || file.size < 900 * 1024) return file;
   try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+    const w = Math.round(bmp.width * scale);
+    const h = Math.round(bmp.height * scale);
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
+    bmp.close?.();
+    const blob = await new Promise(res => canvas.toBlob(res, "image/jpeg", quality));
+    if (blob && blob.size < file.size) {
+      return new File([blob], (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" });
+    }
+  } catch (_) {}
+  return file;
+}
+
+async function submitUploadPhoto(entryId, btn) {
+  const rawFile = document.getElementById("ph-file").files[0];
+  if (!rawFile) return toast("Обери фото");
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ Завантажую..."; }
+  try {
+    const f = await compressPhotoIfNeeded(rawFile);
+    const fd = new FormData();
+    fd.append("photo", f);
+    fd.append("caption", document.getElementById("ph-cap").value.trim());
     await api(`/api/practice/entries/${entryId}/photos`, { method: "POST", body: fd });
     closeModal();
+    haptic("medium");
     toast("Фото додано ✅");
     await renderPracticeTab();
-  } catch (e) { toast(e.message); }
+  } catch (e) {
+    toast(e.message);
+    if (btn) { btn.disabled = false; btn.textContent = "Завантажити"; }
+  }
 }
 
 async function deletePracticePhoto(photoId) {
