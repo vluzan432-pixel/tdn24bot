@@ -227,7 +227,7 @@ def _title_page(doc, profile: dict, cfg: dict, title_lines: list, terms: bool):
         _add_text(p, f"Назва бази практики {base}", 14)
 
     field("Керівник від бази практик ", profile.get("base_supervisor") or "__________")
-    field("Керівник від кафедри ", cfg.get("dept_supervisor") or "__________")
+    field("Керівник від кафедри ", profile.get("dept_supervisor") or cfg.get("dept_supervisor") or "__________")
     if terms:
         field("Терміни: ", cfg.get("terms") or "__________")
 

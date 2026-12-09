@@ -26,7 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 from aiohttp import web
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, InputMediaPhoto
 
 import ai_service as ai
 import db
@@ -44,6 +44,8 @@ from schedule_data import (
 )
 
 log = logging.getLogger("schedule-bot.webapp")
+
+MAX_PHOTOS_PER_REQUEST = 10  # = один альбом Telegram; клієнт сам ділить більші добірки на пачки
 
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
 INIT_DATA_MAX_AGE = 86400  # 24 години
@@ -919,7 +921,7 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         body = await request.json()
         allowed = {
             "full_name", "full_name_gen", "course", "practice_kind",
-            "specialization", "practice_base", "collective", "base_supervisor",
+            "specialization", "practice_base", "collective", "base_supervisor", "dept_supervisor",
         }
         payload = {k: (str(v).strip() if v is not None else "") for k, v in body.items() if k in allowed}
         if payload:
@@ -1058,31 +1060,67 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         entry = db.get_practice_entry(chat_id, entry_id)
         if not entry:
             return _err("Запис не знайдено", 404)
+        # Кілька фото в одному запиті: частини "photo" повторюються, а "caption" після
+        # фото — його підпис (порожній → автопідпис). Старий клієнт із одним фото працює як раніше.
         reader = await request.multipart()
-        photo_bytes = None
-        caption = ""
-        filename = "photo.jpg"
+        items: list = []  # [{"bytes", "filename", "caption"}]
         while True:
             part = await reader.next()
             if part is None:
                 break
             if part.name == "photo":
-                filename = part.filename or "photo.jpg"
-                photo_bytes = await part.read(decode=False)
-            elif part.name == "caption":
-                caption = (await part.text()).strip()
-        if not photo_bytes:
+                data = await part.read(decode=False)
+                if data:
+                    items.append({"bytes": data, "filename": part.filename or "photo.jpg", "caption": ""})
+            elif part.name == "caption" and items:
+                items[-1]["caption"] = (await part.text()).strip()[:300]
+        if not items:
             return _err("Фото не передано")
-        caption = caption or practice._auto_caption(entry)
-        sent = await bot.send_photo(
-            chat_id,
-            BufferedInputFile(photo_bytes, filename=filename),
-            caption=f"📷 Фото-додаток збережено до запису {entry['entry_date']}: {caption}",
-        )
-        file_id = sent.photo[-1].file_id
-        photo_id = db.add_practice_photo(entry_id, file_id, caption)
+        if len(items) > MAX_PHOTOS_PER_REQUEST:
+            return _err(f"За раз можна не більше {MAX_PHOTOS_PER_REQUEST} фото")
+
+        for it in items:
+            it["caption"] = it["caption"] or practice._auto_caption(entry)
+
+        # Telegram потрібен лише щоб отримати file_id (диск Render тимчасовий). Кілька фото
+        # шлемо одним альбомом — це 1 запит і 1 «повідомлення» в чаті замість N окремих.
+        file_ids: list = []
+        try:
+            if len(items) == 1:
+                sent = await bot.send_photo(
+                    chat_id,
+                    BufferedInputFile(items[0]["bytes"], filename=items[0]["filename"]),
+                    caption=f"📷 Фото-додаток збережено до запису {entry['entry_date']}: {items[0]['caption']}"[:1024],
+                )
+                file_ids.append(sent.photo[-1].file_id)
+            else:
+                for start in range(0, len(items), 10):  # ліміт альбому Telegram — 10
+                    chunk = items[start:start + 10]
+                    media = [
+                        InputMediaPhoto(
+                            media=BufferedInputFile(it["bytes"], filename=it["filename"]),
+                            caption=(f"📷 Збережено до запису {entry['entry_date']}: {len(items)} фото" if i == 0 and start == 0 else None),
+                        )
+                        for i, it in enumerate(chunk)
+                    ]
+                    sent_msgs = await bot.send_media_group(chat_id, media)
+                    file_ids.extend(m.photo[-1].file_id for m in sent_msgs)
+        except Exception as e:
+            log.exception("Завантаження фото-додатків")
+            return _err(f"Не вдалось завантажити фото: {e}")
+
+        if len(file_ids) != len(items):
+            log.error("Фото-додатки: надіслано %s, отримано file_id %s", len(items), len(file_ids))
+            return _err("Telegram прийняв не всі фото — спробуй ще раз")
+
+        saved = []
+        for it, file_id in zip(items, file_ids):
+            photo_id = db.add_practice_photo(entry_id, file_id, it["caption"])
+            saved.append({"id": photo_id, "file_id": file_id, "caption": it["caption"]})
         inv_user(chat_id, "practice_entries")
-        return _ok({"id": photo_id, "file_id": file_id, "caption": caption})
+        first = saved[0]
+        return _ok({"id": first["id"], "file_id": first["file_id"], "caption": first["caption"],
+                    "photos": saved, "count": len(saved)})
 
     async def api_practice_photo_delete(request: web.Request):
         auth = require_auth(request)

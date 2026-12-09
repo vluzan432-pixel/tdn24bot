@@ -211,8 +211,9 @@ FIELD_LABELS = {
     "practice_base": "Назва бази практики",
     "collective": "Основний творчий колектив",
     "base_supervisor": "ПІБ та посада керівника від бази практики",
+    "dept_supervisor": "ПІБ та посада керівника від кафедри",
 }
-OPTIONAL_FIELDS = {"collective", "base_supervisor"}
+OPTIONAL_FIELDS = {"collective", "base_supervisor", "dept_supervisor"}
 FIELD_HINTS = {
     "full_name": "Введи ПІБ повністю, напр.: <i>Лузан Владислав Олександрович</i>",
     "specialization": (
@@ -223,6 +224,10 @@ FIELD_HINTS = {
     "practice_base": "Назва бази практики (за розподілом):",
     "collective": "Основний творчий колектив, у якому працюєш на практиці (або пропусти):",
     "base_supervisor": "ПІБ та посада керівника від бази практики (можна пропустити й додати пізніше):",
+    "dept_supervisor": (
+        "ПІБ та посада керівника практики від кафедри, напр.: <i>доц. Іваненко Іван Іванович</i>.\n"
+        "Потрапляє на титулку щоденника й звіту. Якщо очистити — підставиться значення, яке задав адмін для групи."
+    ),
 }
 
 
@@ -246,7 +251,10 @@ def profile_text(chat_id: int) -> str:
         f"<b>Спеціалізація:</b> {v('specialization')}\n"
         f"<b>База практики:</b> {v('practice_base')}\n"
         f"<b>Колектив:</b> {v('collective')}\n"
-        f"<b>Керівник від бази:</b> {v('base_supervisor')}"
+        f"<b>Керівник від бази:</b> {v('base_supervisor')}\n"
+        f"<b>Керівник від кафедри:</b> "
+        + (esc(p["dept_supervisor"]) if p.get("dept_supervisor")
+           else (f"{esc(cfg.get('dept_supervisor'))} <i>(як у групі)</i>" if cfg.get("dept_supervisor") else "<i>не вказано</i>"))
     )
 
 
@@ -254,7 +262,8 @@ def profile_keyboard() -> InlineKeyboardMarkup:
     return kb(
         [btn("✏️ ПІБ", "pf_edit:full_name"), btn("🎼 Спеціалізація", "pf_edit:specialization")],
         [btn("🏫 База практики", "pf_edit:practice_base"), btn("🎭 Колектив", "pf_edit:collective")],
-        [btn("👨‍🏫 Керівник від бази", "pf_edit:base_supervisor")],
+        [btn("👨‍🏫 Керівник від бази", "pf_edit:base_supervisor"),
+         btn("🏛 Керівник від кафедри", "pf_edit:dept_supervisor")],
         [btn("🎓 Курс", "pf_course"), btn("📋 Вид практики", "pf_kind")],
         [btn("👥 Змінити групу", "choose_group")],
         [btn("🏠 Меню", "main_menu")],

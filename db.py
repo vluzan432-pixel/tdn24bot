@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     practice_base TEXT,
     collective TEXT,
     base_supervisor TEXT,
+    dept_supervisor TEXT,
     updated_at TEXT
 );
 
@@ -319,6 +320,10 @@ def init_db():
             conn.execute(f"ALTER TABLE users ADD COLUMN {column}")
         except Exception:
             pass  # Стовпець уже існує.
+    try:
+        conn.execute("ALTER TABLE profiles ADD COLUMN dept_supervisor TEXT")
+    except Exception:
+        pass  # Стовпець уже існує.
     try:
         conn.execute("ALTER TABLE individual_lessons ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
     except Exception:
@@ -1150,7 +1155,7 @@ def set_practice_cfg(group: str, field: str, value: str):
 
 _PROFILE_FIELDS = (
     "full_name", "full_name_gen", "course", "practice_kind",
-    "specialization", "practice_base", "collective", "base_supervisor",
+    "specialization", "practice_base", "collective", "base_supervisor", "dept_supervisor",
 )
 
 

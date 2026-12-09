@@ -1157,11 +1157,23 @@ async function deletePracticeEntry(id) {
 }
 
 function openUploadPhotoModal(entryId) {
-  openModal("📷 Додати фото-додаток", `
-    <div class="field"><label>Фото</label><input id="ph-file" type="file" accept="image/*" class="input" /></div>
-    <div class="field"><label>Підпис (необов'язково)</label><input id="ph-cap" class="input" placeholder="Автопідпис, якщо порожньо" /></div>
+  openModal("📷 Додати фото-додатки", `
+    <div class="field"><label>Фото (можна обрати одразу кілька)</label><input id="ph-file" type="file" accept="image/*" multiple class="input" onchange="onPhotosPicked()" /></div>
+    <div id="ph-list" class="small muted"></div>
+    <div class="field" id="ph-cap-wrap"><label>Підпис (необов'язково)</label><input id="ph-cap" class="input" placeholder="Автопідпис, якщо порожньо" /></div>
+    <div class="small muted" id="ph-hint" style="display:none;margin-bottom:8px">Для кількох фото підписи створюються автоматично — потім кожен можна змінити олівцем ✏️ біля фото.</div>
     <button id="ph-upload-btn" class="btn btn-full" onclick="submitUploadPhoto(${entryId}, this)">Завантажити</button>
   `);
+}
+
+function onPhotosPicked() {
+  const files = Array.from(document.getElementById("ph-file").files || []);
+  const many = files.length > 1;
+  document.getElementById("ph-cap-wrap").style.display = many ? "none" : "";
+  document.getElementById("ph-hint").style.display = many ? "" : "none";
+  document.getElementById("ph-list").textContent = files.length
+    ? `Обрано: ${files.length} ${files.length === 1 ? "фото" : "фото"} · ${(files.reduce((n, f) => n + f.size, 0) / 1048576).toFixed(1)} МБ`
+    : "";
 }
 
 async function compressPhotoIfNeeded(file, maxSide = 1600, quality = 0.85) {
@@ -1184,21 +1196,39 @@ async function compressPhotoIfNeeded(file, maxSide = 1600, quality = 0.85) {
   return file;
 }
 
+const PHOTOS_PER_BATCH = 5;  // менші пачки: менший запит, видно прогрес, збій не губить усе
+
 async function submitUploadPhoto(entryId, btn) {
-  const rawFile = document.getElementById("ph-file").files[0];
-  if (!rawFile) return toast("Обери фото");
-  if (btn) { btn.disabled = true; btn.textContent = "⏳ Завантажую..."; }
+  const files = Array.from(document.getElementById("ph-file").files || []);
+  if (!files.length) return toast("Обери фото");
+  const single = files.length === 1;
+  const caption = single ? document.getElementById("ph-cap").value.trim() : "";
+  if (btn) btn.disabled = true;
+  let done = 0;
   try {
-    const f = await compressPhotoIfNeeded(rawFile);
-    const fd = new FormData();
-    fd.append("photo", f);
-    fd.append("caption", document.getElementById("ph-cap").value.trim());
-    await api(`/api/practice/entries/${entryId}/photos`, { method: "POST", body: fd });
+    for (let i = 0; i < files.length; i += PHOTOS_PER_BATCH) {
+      const batch = files.slice(i, i + PHOTOS_PER_BATCH);
+      if (btn) btn.textContent = `⏳ Завантажую ${Math.min(i + batch.length, files.length)}/${files.length}…`;
+      const fd = new FormData();
+      for (const raw of batch) {
+        fd.append("photo", await compressPhotoIfNeeded(raw));
+        fd.append("caption", caption);  // порожній → автопідпис на сервері
+      }
+      await api(`/api/practice/entries/${entryId}/photos`, { method: "POST", body: fd });
+      done += batch.length;
+    }
     closeModal();
     haptic("medium");
-    toast("Фото додано ✅");
+    toast(done === 1 ? "Фото додано ✅" : `Додано фото: ${done} ✅`);
     await renderPracticeTab();
   } catch (e) {
+    // Частину пачок могло вже зберегтися — не даємо повторити їх і створити дублі.
+    if (done) {
+      closeModal();
+      toast(`Додано ${done} з ${files.length}. Помилка: ${e.message}`);
+      await renderPracticeTab();
+      return;
+    }
     toast(e.message);
     if (btn) { btn.disabled = false; btn.textContent = "Завантажити"; }
   }
@@ -1407,6 +1437,7 @@ async function renderProfileTab() {
       <div class="field"><label>База практики</label><input id="pf-base" class="input" value="${esc(p.practice_base || "")}" /></div>
       <div class="field"><label>Колектив</label><input id="pf-coll" class="input" value="${esc(p.collective || "")}" /></div>
       <div class="field"><label>Керівник від бази</label><input id="pf-sup" class="input" value="${esc(p.base_supervisor || "")}" /></div>
+      <div class="field"><label>Керівник від кафедри</label><input id="pf-dept" class="input" value="${esc(p.dept_supervisor || "")}" placeholder="${esc(state.boot.practice_cfg.dept_supervisor || "ПІБ та посада")}" /><div class="small muted">Потрапляє на титулку щоденника й звіту. Порожньо — підставиться значення групи.</div></div>
       <button class="btn btn-full" onclick="saveProfile()">💾 Зберегти профіль</button>
     </div>
 
@@ -1454,6 +1485,7 @@ async function saveProfile() {
         practice_base: document.getElementById("pf-base").value,
         collective: document.getElementById("pf-coll").value,
         base_supervisor: document.getElementById("pf-sup").value,
+        dept_supervisor: document.getElementById("pf-dept").value,
       },
     });
     state.boot.profile = res.profile;
