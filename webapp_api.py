@@ -977,7 +977,8 @@ def setup_routes(app: web.Application, *, bot, bot_module):
             return _ok({"analysis": {"questions": []}})
         profile, cfg = practice._ctx(chat_id)
         try:
-            questions = await practice_ai.analyze_entry(profile, cfg, raw)
+            history = practice_ai.history_context(chat_id, raw, (body.get("entry_date") or "").strip() or None)
+            questions = await practice_ai.analyze_entry(profile, cfg, raw, history)
         except Exception as e:
             return _err(f"Помилка ШІ: {e}")
         return _ok({"analysis": {"questions": questions or []}})
@@ -1004,7 +1005,8 @@ def setup_routes(app: web.Application, *, bot, bot_module):
         desc = desc[:6000]
         profile, cfg = practice._ctx(chat_id)
         try:
-            draft = await practice_ai.generate_entry(profile, cfg, practice.fmt_ua(entry_date), desc)
+            history = practice_ai.history_context(chat_id, desc, entry_date)
+            draft = await practice_ai.generate_entry(profile, cfg, practice.fmt_ua(entry_date), desc, history)
         except Exception as e:
             return _err(f"Помилка ШІ: {e}")
         return _ok({"draft": draft})

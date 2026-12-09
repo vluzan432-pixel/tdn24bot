@@ -593,7 +593,8 @@ async def _run_analyze(target, state: FSMContext):
     profile, cfg = _ctx(target.from_user.id)
     status = await msg_of(target).answer("⏳ Аналізую опис…")
     try:
-        questions = await practice_ai.analyze_entry(profile, cfg, data["desc"])
+        history = practice_ai.history_context(target.from_user.id, data["desc"], data.get("date"))
+        questions = await practice_ai.analyze_entry(profile, cfg, data["desc"], history)
     except ai.AIUnavailable as e:
         log.warning("analyze_entry: %s", e)
         await status.edit_text(AI_DOWN_TEXT, reply_markup=kb([btn("🔁 Спробувати ще раз", "pr_retry_analyze")], [CANCEL]))
@@ -635,7 +636,8 @@ async def _run_generate(target, state: FSMContext):
     profile, cfg = _ctx(target.from_user.id)
     status = await msg_of(target).answer("⏳ Генерую запис…")
     try:
-        draft = await practice_ai.generate_entry(profile, cfg, fmt_ua(data["date"]), data["desc"])
+        history = practice_ai.history_context(target.from_user.id, data["desc"], data.get("date"))
+        draft = await practice_ai.generate_entry(profile, cfg, fmt_ua(data["date"]), data["desc"], history)
     except ai.AIUnavailable as e:
         log.warning("generate_entry: %s", e)
         await status.edit_text(AI_DOWN_TEXT, reply_markup=kb([btn("🔁 Спробувати ще раз", "pr_retry_gen")], [CANCEL]))

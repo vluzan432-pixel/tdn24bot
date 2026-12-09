@@ -140,9 +140,77 @@ def profile_context(profile: dict, cfg: dict) -> str:
     return "\n".join(parts)
 
 
+# ------------------------------------------------------------ «пам'ять» щоденника
+
+HISTORY_RECENT = 6        # останні записи завжди йдуть у контекст
+HISTORY_SIMILAR = 4       # + найсхожіші за змістом із решти
+HISTORY_ANNOT_CHARS = 450
+HISTORY_TOTAL_CHARS = 6500
+
+
+def _stems(text: str) -> set:
+    """Грубі «основи» слів (перші 5 літер) — щоб «репетиція/репетиції/репетицію» збігались."""
+    return {w[:5] for w in re.findall(r"[а-яіїєґa-z']{4,}", (text or "").lower())}
+
+
+def history_context(chat_id: int, description: str, exclude_date: str | None = None) -> str:
+    """Стисла історія записів студента для ШІ: останні + найсхожіші на поточний опис.
+    Порожній рядок, якщо записів ще немає (або БД недоступна — пам'ять не критична)."""
+    try:
+        import db
+        entries = [e for e in db.practice_entries(chat_id) if e["entry_date"] != exclude_date]
+    except Exception:
+        log.exception("history_context: не вдалось прочитати записи")
+        return ""
+    if not entries:
+        return ""
+    recent = entries[-HISTORY_RECENT:]
+    rest = entries[:-HISTORY_RECENT]
+    want = _stems(description)
+    scored = sorted(
+        ((len(want & _stems(e["tasks"] + " " + e["annotation"])), e) for e in rest),
+        key=lambda x: x[0], reverse=True,
+    )
+    similar = [e for score, e in scored[:HISTORY_SIMILAR] if score >= 2]
+    chosen = sorted(similar + recent, key=lambda e: e["entry_date"])
+
+    lines, total = [], 0
+    for e in chosen:
+        d = f"{e['entry_date'][8:10]}.{e['entry_date'][5:7]}.{e['entry_date'][:4]}"
+        annot = (e["annotation"] or "").strip()
+        if len(annot) > HISTORY_ANNOT_CHARS:
+            annot = annot[:HISTORY_ANNOT_CHARS].rsplit(" ", 1)[0] + "…"
+        block = f"[{d}] Перелік: {e['tasks']}\nАнотація: {annot}"
+        if total + len(block) > HISTORY_TOTAL_CHARS:
+            break
+        lines.append(block)
+        total += len(block)
+    return "\n\n".join(lines)
+
+
+HISTORY_ANALYZE_RULES = (
+    "ПАМ'ЯТЬ: нижче — попередні записи цього студента. Вважай усе, що в них уже є (колектив, "
+    "склад, ролі учасників, керівник, формат, репертуар, звичний перебіг репетицій), ВІДОМИМ — "
+    "НЕ перепитуй цього, навіть якщо в сьогоднішньому описі цього немає. Якщо день схожий на "
+    "попередні (щоденні репетиції, заняття), став enough=true. Питай ЛИШЕ про те, що справді нове "
+    "й ні в описі, ні в історії не зустрічається, і не більше 2 запитань."
+)
+
+HISTORY_GENERATE_RULES = (
+    "ПАМ'ЯТЬ: нижче — попередні записи цього студента. Якщо сьогоднішній опис — продовження "
+    "звичної діяльності (напр. «репетиція», «як завжди»), бери з історії вже відомі факти "
+    "(колектив, склад, ролі, формат, репертуар) і НЕ вимагай їх повторно, [ПЕРЕВІРИТИ] для них не став. "
+    "Нових фактів, яких немає ні в описі, ні в історії, не вигадуй. НЕ копіюй формулювань минулих "
+    "записів: кожен запис має звучати по-своєму — інші початки речень, інша побудова, акценти на тому, "
+    "що нове за цей день; де доречно, показуй поступ (що вже опрацьовано → що далі). "
+    "Побажання й виправлення студента в описі (зокрема «Додаткові побажання») мають НАЙВИЩИЙ "
+    "пріоритет і переважають історію."
+)
+
+
 # ------------------------------------------------------------ записи щоденника
 
-async def analyze_entry(profile: dict, cfg: dict, description: str) -> list:
+async def analyze_entry(profile: dict, cfg: dict, description: str, history: str = "") -> list:
     """Повертає список із 0–4 навідних запитань (порожній = інформації достатньо)."""
     system = (
         "Ти — помічник студента-музиканта, який веде щоденник практики. "
@@ -157,11 +225,16 @@ async def analyze_entry(profile: dict, cfg: dict, description: str) -> list:
     prompt = (
         f"{TASKS_CONTEXT}\n\nПРОФІЛЬ:\n{profile_context(profile, cfg)}\n\nОПИС ДНЯ ВІД СТУДЕНТА:\n{description}"
     )
+    limit = 4
+    if history:
+        system = system.replace("Відповідь — ЛИШЕ JSON", HISTORY_ANALYZE_RULES + " Відповідь — ЛИШЕ JSON", 1)
+        prompt += f"\n\nПОПЕРЕДНІ ЗАПИСИ ЩОДЕННИКА:\n{history}"
+        limit = 2
     data = await ai.generate_json(system, prompt, temperature=0.3, max_tokens=800)
     if not isinstance(data, dict) or data.get("enough"):
         return []
     questions = [str(q).strip() for q in (data.get("questions") or []) if str(q).strip()]
-    return questions[:4]
+    return questions[:limit]
 
 
 _TASKS_KEYS = ("tasks", "task", "перелік", "перелік виконаних завдань", "завдання", "роботи")
@@ -230,7 +303,7 @@ async def _entry_json_with_retry(system: str, prompt: str, temperature: float) -
     raise ai.AIUnavailable(f"ШІ повернув неповний запис ({shape})")
 
 
-async def generate_entry(profile: dict, cfg: dict, date_str: str, description: str) -> dict:
+async def generate_entry(profile: dict, cfg: dict, date_str: str, description: str, history: str = "") -> dict:
     """Повертає {'tasks': str, 'annotation': str}."""
     system = (
         "Ти — помічник студента-музиканта (університет культури і мистецтв), який оформлює "
@@ -249,6 +322,9 @@ async def generate_entry(profile: dict, cfg: dict, date_str: str, description: s
         f"{TASKS_CONTEXT}\n\nПРОФІЛЬ:\n{profile_context(profile, cfg)}\n\nДАТА: {date_str}\n\n"
         f"ЩО РОЗПОВІВ СТУДЕНТ (включно з відповідями на уточнення):\n{description}"
     )
+    if history:
+        system = system.replace(_JSON_TAIL, HISTORY_GENERATE_RULES + "\n" + _JSON_TAIL, 1)
+        prompt += f"\n\nПОПЕРЕДНІ ЗАПИСИ ЩОДЕННИКА:\n{history}"
     return await _entry_json_with_retry(system, prompt, 0.7)
 
 
