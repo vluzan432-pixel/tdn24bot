@@ -15,6 +15,7 @@ sqlite3, але вміє підключатись і до звичайного �
                           зберігається між рестартами)
 """
 
+import logging
 import os
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -207,26 +208,99 @@ def _today_kyiv() -> date:
     return datetime.now(KYIV_TZ).date()
 
 
+def _is_transient(exc: Exception) -> bool:
+    """Обрив каналу до Turso (Render «присипляє» процес — спільне з'єднання
+    протухає): Hrana / connection closed / stream expired / timeout."""
+    text = str(exc).lower()
+    return any(k in text for k in (
+        "hrana", "connection closed", "connection reset", "stream", "timed out", "timeout",
+        "broken pipe", "http error", "eof",
+    ))
+
+
+def _reset_remote():
+    global _REMOTE_CONNECTION
+    try:
+        if _REMOTE_CONNECTION is not None:
+            _REMOTE_CONNECTION.close()
+    except Exception:
+        pass
+    _REMOTE_CONNECTION = None
+
+
+class _RetryCursor:
+    """Курсор, що при обриві каналу один раз перепідключається й повторює
+    запит. У libsql помилка може вилізти вже на fetch*(), а не на execute()."""
+
+    def __init__(self, shared, sql, params):
+        self._shared, self._sql, self._params = shared, sql, params
+        self._cursor = self._run()
+
+    def _run(self):
+        return self._shared._raw().execute(self._sql, *self._params)
+
+    def _retry(self, method, *a, **kw):
+        try:
+            return getattr(self._cursor, method)(*a, **kw)
+        except Exception as e:
+            if not _is_transient(e):
+                raise
+            logging.getLogger("db").warning("Turso: обрив зв'язку (%s) — перепідключаюсь", e)
+            _reset_remote()
+            self._cursor = self._run()
+            return getattr(self._cursor, method)(*a, **kw)
+
+    def fetchone(self):
+        return self._retry("fetchone")
+
+    def fetchall(self):
+        return self._retry("fetchall")
+
+    def fetchmany(self, *a):
+        return self._retry("fetchmany", *a)
+
+    def __getattr__(self, name):  # lastrowid, rowcount, description…
+        return getattr(self._cursor, name)
+
+
 class _SharedRemoteConnection:
     """Обгортка: старий код може викликати close(), але спільний канал Turso
-    лишається відкритим для наступного запиту."""
+    лишається відкритим для наступного запиту. Додано самовідновлення."""
 
-    def __init__(self, connection):
-        self._connection = connection
+    def _raw(self):
+        global _REMOTE_CONNECTION
+        if _REMOTE_CONNECTION is None:
+            _REMOTE_CONNECTION = libsql.connect(database=TURSO_URL, auth_token=TURSO_TOKEN)
+        return _REMOTE_CONNECTION
 
     def close(self):
         pass
 
+    def execute(self, sql, *params):
+        # libsql приймає і execute(sql, (a, b)), і execute(sql, [a, b])
+        try:
+            return _RetryCursor(self, sql, params)
+        except Exception as e:
+            if not _is_transient(e):
+                raise
+            _reset_remote()
+            return _RetryCursor(self, sql, params)
+
+    def commit(self):
+        try:
+            return self._raw().commit()
+        except Exception as e:
+            if _is_transient(e):
+                _reset_remote()
+            raise
+
     def __getattr__(self, name):
-        return getattr(self._connection, name)
+        return getattr(self._raw(), name)
 
 
 def _connect():
-    global _REMOTE_CONNECTION
     if TURSO_URL:
-        if _REMOTE_CONNECTION is None:
-            _REMOTE_CONNECTION = libsql.connect(database=TURSO_URL, auth_token=TURSO_TOKEN)
-        return _SharedRemoteConnection(_REMOTE_CONNECTION)
+        return _SharedRemoteConnection()
     return libsql.connect(LOCAL_DB_PATH)
 
 

@@ -13,7 +13,10 @@ practice_ai.py — системні промти та сценарії гене�
 import asyncio
 import re
 
+import logging
 import ai_service as ai
+
+log = logging.getLogger("practice_ai")
 
 CRITERIA = (
     "Критерії оцінювання щоденника: об'єм виконаних завдань; послідовність дат, "
@@ -161,6 +164,72 @@ async def analyze_entry(profile: dict, cfg: dict, description: str) -> list:
     return questions[:4]
 
 
+_TASKS_KEYS = ("tasks", "task", "перелік", "перелік виконаних завдань", "завдання", "роботи")
+_ANNOT_KEYS = ("annotation", "annotations", "анотація", "опис", "description", "summary", "text")
+_JSON_TAIL = 'Відповідь — ЛИШЕ JSON: {"tasks": "...", "annotation": "..."}.'
+_TEXT_TAIL = "Відповідь — РІВНО у двох рядках-блоках, без JSON і markdown:\nПЕРЕЛІК: <текст>\nАНОТАЦІЯ: <текст>"
+
+
+def _as_text(value) -> str:
+    if isinstance(value, (list, tuple)):
+        return " ".join(str(v).strip() for v in value if str(v).strip())
+    if isinstance(value, dict):
+        return " ".join(_as_text(v) for v in value.values())
+    return str(value or "").strip()
+
+
+def _coerce_entry(data) -> dict | None:
+    """Модель інколи повертає валідний JSON з іншими назвами ключів, у списку чи
+    в обгортці {"entry": {...}}. Приводимо до {'tasks','annotation'}."""
+    if isinstance(data, list) and data:
+        data = data[0]
+    if not isinstance(data, dict):
+        return None
+    if len(data) == 1 and isinstance(next(iter(data.values())), (dict, list)):
+        return _coerce_entry(next(iter(data.values())))
+    low = {str(k).strip().lower(): v for k, v in data.items()}
+    tasks = next((_as_text(low[k]) for k in _TASKS_KEYS if _as_text(low.get(k))), "")
+    annot = next((_as_text(low[k]) for k in _ANNOT_KEYS if _as_text(low.get(k))), "")
+    if tasks and annot:
+        return {"tasks": tasks, "annotation": annot}
+    return None
+
+
+def _parse_text_entry(text: str) -> dict | None:
+    m = re.search(r"ПЕРЕЛІК\s*:\s*(.+?)\s*АНОТАЦІЯ\s*:\s*(.+)", text or "", re.S | re.I)
+    if not m:
+        return None
+    tasks, annot = m.group(1).strip(), m.group(2).strip()
+    return {"tasks": tasks, "annotation": annot} if tasks and annot else None
+
+
+async def _entry_json_with_retry(system: str, prompt: str, temperature: float) -> dict:
+    """Спроби 1–2: JSON-режим. Спроба 3: звичайний текст «ПЕРЕЛІК/АНОТАЦІЯ» —
+    якщо JSON-режим для цього запиту стабільно віддає не те, текстовий обходить це."""
+    shape = "?"
+    for attempt in range(2):
+        try:
+            data = await ai.generate_json(system, prompt, temperature=temperature, max_tokens=2500)
+        except ai.AIUnavailable as e:
+            if "JSON" not in str(e):
+                raise  # мережа/ліміти вже повторюються всередині generate()
+            log.warning("ШІ: некоректний JSON (спроба %s): %s", attempt + 1, e)
+            shape = "некоректний JSON"
+            continue
+        entry = _coerce_entry(data)
+        if entry:
+            return entry
+        shape = f"ключі: {list(data)[:6]}" if isinstance(data, dict) else f"тип {type(data).__name__}"
+        log.warning("ШІ: неповний запис (спроба %s), %s, відповідь: %s", attempt + 1, shape, str(data)[:500])
+    text = await ai.generate(system.replace(_JSON_TAIL, _TEXT_TAIL), prompt, json_mode=False,
+                             temperature=temperature, max_tokens=2500)
+    entry = _parse_text_entry(text)
+    if entry:
+        return entry
+    log.warning("ШІ: текстовий режим теж без запису: %s", (text or "")[:500])
+    raise ai.AIUnavailable(f"ШІ повернув неповний запис ({shape})")
+
+
 async def generate_entry(profile: dict, cfg: dict, date_str: str, description: str) -> dict:
     """Повертає {'tasks': str, 'annotation': str}."""
     system = (
@@ -180,10 +249,7 @@ async def generate_entry(profile: dict, cfg: dict, date_str: str, description: s
         f"{TASKS_CONTEXT}\n\nПРОФІЛЬ:\n{profile_context(profile, cfg)}\n\nДАТА: {date_str}\n\n"
         f"ЩО РОЗПОВІВ СТУДЕНТ (включно з відповідями на уточнення):\n{description}"
     )
-    data = await ai.generate_json(system, prompt, temperature=0.7, max_tokens=2000)
-    if not isinstance(data, dict) or not data.get("tasks") or not data.get("annotation"):
-        raise ai.AIUnavailable("ШІ повернув неповний запис")
-    return {"tasks": str(data["tasks"]).strip(), "annotation": str(data["annotation"]).strip()}
+    return await _entry_json_with_retry(system, prompt, 0.7)
 
 
 async def rewrite_entry(profile: dict, cfg: dict, entry: dict) -> dict:
@@ -201,10 +267,7 @@ async def rewrite_entry(profile: dict, cfg: dict, entry: dict) -> dict:
         f"ПРОФІЛЬ:\n{profile_context(profile, cfg)}\n\nДАТА: {entry['entry_date']}\n\n"
         f"ПОТОЧНИЙ ЗАПИС.\nПерелік: {entry['tasks']}\nАнотація: {entry['annotation']}"
     )
-    data = await ai.generate_json(system, prompt, temperature=0.5, max_tokens=2000)
-    if not isinstance(data, dict) or not data.get("tasks") or not data.get("annotation"):
-        raise ai.AIUnavailable("ШІ повернув неповний запис")
-    return {"tasks": str(data["tasks"]).strip(), "annotation": str(data["annotation"]).strip()}
+    return await _entry_json_with_retry(system, prompt, 0.5)
 
 
 # ------------------------------------------------------------ звіт

@@ -4387,7 +4387,11 @@ async def _check_reminders_impl():
 async def cron_handler(request: web.Request):
     if request.query.get("secret") != CRON_SECRET:
         return web.Response(status=403, text="forbidden")
-    await check_reminders()
+    try:
+        await check_reminders()
+    except Exception:
+        log.exception("/cron: check_reminders впав")
+        return web.Response(status=500, text="error")  # пінгер покаже збій, наступний запуск через хвилину-5
     return web.Response(text="ok")
 
 
